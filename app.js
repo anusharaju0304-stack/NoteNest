@@ -1,5 +1,5 @@
 
-const API_URL = "http://localhost:3000";
+const API_URL = "https://notenest-u0yz.onrender.com";
 const STORAGE_KEY = "notenest_notes_v2";
 const COLORS = ["cream", "pink", "blue", "green", "lavender", "peach"];
 
