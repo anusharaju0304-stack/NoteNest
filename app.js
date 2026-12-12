@@ -1,6 +1,6 @@
 
+const API_URL = "http://localhost:3000";
 const STORAGE_KEY = "notenest_notes_v2";
-
 const COLORS = ["cream", "pink", "blue", "green", "lavender", "peach"];
 
 const emptyNote = {
@@ -11,7 +11,7 @@ const emptyNote = {
   pinned: false
 };
 
-let notes = loadNotes();
+let notes = [];
 let searchText = "";
 let selectedTag = "";
 let pinnedOnly = false;
@@ -20,23 +20,14 @@ let previewMode = false;
 
 const app = document.getElementById("app");
 
-function loadNotes() {
+// Keep an old local copy as a backup and for first-time migration.
+function loadOldNotes() {
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
     return Array.isArray(saved) ? saved : [];
   } catch {
     return [];
   }
-}
-
-function saveNotes() {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(notes));
-}
-
-function makeId() {
-  return crypto.randomUUID
-    ? crypto.randomUUID()
-    : Date.now().toString(36) + Math.random().toString(36).slice(2);
 }
 
 function escapeHTML(value = "") {
@@ -49,7 +40,111 @@ function escapeHTML(value = "") {
   })[char]);
 }
 
-// Basic Markdown rendering. Raw HTML is escaped before formatting.
+// API helpers
+async function apiRequest(endpoint, options = {}) {
+  const response = await fetch(`${API_URL}${endpoint}`, {
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...(options.headers || {})
+    }
+  });
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    throw new Error(data.error || "Something went wrong.");
+  }
+
+  return data;
+}
+
+async function loadServerNotes() {
+  return apiRequest("/notes");
+}
+
+async function createServerNote(note) {
+  return apiRequest("/notes", {
+    method: "POST",
+    body: JSON.stringify(note)
+  });
+}
+
+async function updateServerNote(id, note) {
+  return apiRequest(`/notes/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    body: JSON.stringify(note)
+  });
+}
+
+async function deleteServerNote(id) {
+  return apiRequest(`/notes/${encodeURIComponent(id)}`, {
+    method: "DELETE"
+  });
+}
+
+// Load the Socket.IO browser client from the backend.
+function loadSocketClient() {
+  return new Promise((resolve, reject) => {
+    if (window.io) {
+      resolve();
+      return;
+    }
+
+    const script = document.createElement("script");
+    script.src = `${API_URL}/socket.io/socket.io.js`;
+
+    script.onload = resolve;
+    script.onerror = () => reject(
+      new Error("Could not load the live-sync connection.")
+    );
+
+    document.head.appendChild(script);
+  });
+}
+
+async function connectLiveSync() {
+  try {
+    await loadSocketClient();
+
+    const socket = window.io(API_URL);
+
+    socket.on("connect", () => {
+      console.log("NoteNest live sync connected.");
+      updateConnectionStatus(true);
+    });
+
+    socket.on("disconnect", () => {
+      console.log("NoteNest live sync disconnected.");
+      updateConnectionStatus(false);
+    });
+
+    socket.on("notes:changed", updatedNotes => {
+      notes = Array.isArray(updatedNotes) ? updatedNotes : [];
+
+      // Do not close an editor while another client is making changes.
+      if (!document.querySelector(".modal")) {
+        render();
+      }
+    });
+
+  } catch (error) {
+    console.error("Live sync error:", error);
+    updateConnectionStatus(false);
+  }
+}
+
+function updateConnectionStatus(connected) {
+  const status = document.querySelector(".live");
+
+  if (status) {
+    status.textContent = connected
+      ? "● Live sync connected"
+      : "● Reconnecting...";
+  }
+}
+
+// Safe Markdown rendering.
 function renderMarkdown(markdown = "") {
   let text = escapeHTML(markdown);
 
@@ -143,7 +238,7 @@ function render() {
         <b>✳</b> NoteNest
       </a>
       <nav>
-        <span class="live">● Local storage</span>
+        <span class="live">● Connecting...</span>
         <button class="light" id="exportMd">↓ Export .md</button>
         <button class="light" id="printPdf">↓ Save as PDF</button>
         <button class="solid" id="newNote">＋ New note</button>
@@ -316,14 +411,9 @@ function showEditor(note) {
           <button type="button" id="closeModal" aria-label="Close">×</button>
         </div>
 
-        <input
-          class="title"
-          id="noteTitle"
-          required
-          maxlength="120"
+        <input class="title" id="noteTitle" required maxlength="120"
           placeholder="Give your note a title..."
-          value="${escapeHTML(note.title)}"
-        >
+          value="${escapeHTML(note.title)}">
 
         <div class="switch">
           <b>YOUR NOTE</b>
@@ -443,7 +533,7 @@ Markdown examples:
     }
   }
 
-  document.getElementById("noteForm").addEventListener("submit", event => {
+  document.getElementById("noteForm").addEventListener("submit", async event => {
     event.preventDefault();
 
     const title = document.getElementById("noteTitle").value.trim();
@@ -474,7 +564,6 @@ Markdown examples:
     }
 
     const updatedNote = {
-      id: editingId || makeId(),
       title,
       content,
       tags,
@@ -484,38 +573,58 @@ Markdown examples:
       updatedAt: new Date().toISOString()
     };
 
-    if (editingId) {
-      notes = notes.map(item =>
-        item.id === editingId ? updatedNote : item
-      );
-    } else {
-      notes.push(updatedNote);
-    }
+    const saveButton = event.submitter;
+    saveButton.disabled = true;
+    saveButton.textContent = "Saving...";
 
-    saveNotes();
-    closeEditor();
-    render();
+    try {
+      if (editingId) {
+        await updateServerNote(editingId, updatedNote);
+      } else {
+        await createServerNote(updatedNote);
+      }
+
+      closeEditor();
+      notes = await loadServerNotes();
+      render();
+    } catch (err) {
+      error.textContent = `Could not save note: ${err.message}`;
+      error.hidden = false;
+      saveButton.disabled = false;
+      saveButton.textContent = "Save note";
+    }
   });
 }
 
-function deleteNote(id) {
+async function deleteNote(id) {
   const note = notes.find(item => item.id === id);
   if (!note) return;
 
   if (!confirm(`Delete "${note.title}"? This cannot be undone.`)) return;
 
-  notes = notes.filter(item => item.id !== id);
-  saveNotes();
-  render();
+  try {
+    await deleteServerNote(id);
+    notes = await loadServerNotes();
+    render();
+  } catch (error) {
+    alert(`Could not delete note: ${error.message}`);
+  }
 }
 
-function togglePin(id) {
-  notes = notes.map(note =>
-    note.id === id ? { ...note, pinned: !note.pinned } : note
-  );
+async function togglePin(id) {
+  const note = notes.find(item => item.id === id);
+  if (!note) return;
 
-  saveNotes();
-  render();
+  try {
+    await updateServerNote(id, {
+      pinned: !note.pinned
+    });
+
+    notes = await loadServerNotes();
+    render();
+  } catch (error) {
+    alert(`Could not update note: ${error.message}`);
+  }
 }
 
 function exportMarkdown() {
@@ -570,12 +679,51 @@ function downloadFile(filename, content, type) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-// Synchronise local changes between tabs using the browser storage event.
-window.addEventListener("storage", event => {
-  if (event.key === STORAGE_KEY) {
-    notes = loadNotes();
-    render();
-  }
-});
+// Start the app and migrate old browser notes if the server is empty.
+async function initializeApp() {
+  render();
 
-render();
+  try {
+    let serverNotes = await loadServerNotes();
+
+    if (serverNotes.length === 0) {
+      const oldNotes = loadOldNotes();
+
+      if (oldNotes.length > 0) {
+        console.log("Migrating existing browser notes to the server...");
+
+        for (const note of oldNotes) {
+          if (note.title && note.title.trim()) {
+            await createServerNote({
+              title: note.title,
+              content: note.content || "",
+              tags: note.tags || [],
+              colour: note.colour || "cream",
+              pinned: Boolean(note.pinned)
+            });
+          }
+        }
+
+        console.log("Note migration completed.");
+        serverNotes = await loadServerNotes();
+      }
+    }
+
+    notes = serverNotes;
+    render();
+
+    await connectLiveSync();
+
+  } catch (error) {
+    console.error("NoteNest connection error:", error);
+
+    app.innerHTML += `
+      <p style="text-align:center;color:#b33;padding:20px">
+        Could not connect to NoteNest server.
+        Make sure the backend is running at ${API_URL}.
+      </p>
+    `;
+  }
+}
+
+initializeApp();
